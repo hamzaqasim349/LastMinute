@@ -164,6 +164,7 @@ struct JobRowView: View {
     @State private var timer: Timer? = nil
     @State private var expandedCandidateID: String? = nil
     @State private var showDeleteAlert = false
+    @State private var statusPopup: StatusPopupData?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -187,10 +188,14 @@ struct JobRowView: View {
                     .alert("Delete Job", isPresented: $showDeleteAlert) {
                         Button("Cancel", role: .cancel) { }
                         Button("Delete", role: .destructive) {
-                            jobStore.deleteJob(job)
+                            jobStore.deleteJob(job) { popup in
+                                statusPopup = popup
+                            }
                         }
                     } message: {
-                        Text("Are you sure you want to delete this job? This action cannot be undone.")
+                        Text(job.paymentStatusValue == .held
+                             ? "Are you sure you want to delete this job? The payment held for it will be refunded to your card. This action cannot be undone."
+                             : "Are you sure you want to delete this job? This action cannot be undone.")
                     }
                 }
             }
@@ -201,6 +206,17 @@ struct JobRowView: View {
                 jobDetailRow(icon: "sterlingsign.circle.fill", text: "\(job.pay) /hr")
                 jobDetailRow(icon: "calendar", text: formattedDate(job.date))
                 jobDetailRow(icon: "clock", text: job.time)
+
+                if isWorkerView {
+                    WorkerPaymentLabel(job: job)
+                } else if let method = job.paymentMethodValue {
+                    jobDetailRow(
+                        icon: method.icon,
+                        text: method == .card
+                            ? "Card • £\(String(format: "%.2f", job.resolvedJobFee)) total"
+                            : "Cash payment"
+                    )
+                }
             }
 
             // Expiry timer
@@ -279,10 +295,8 @@ struct JobRowView: View {
                                 }
                             },
                             onAccept: { done in
-                                jobStore.acceptCandidate(job: job, candidate: candidate) { error in
-                                    if let error = error {
-                                        print("Error accepting candidate: \(error.localizedDescription)")
-                                    }
+                                Task {
+                                    statusPopup = await JobActions.accept(job: job, candidate: candidate)
                                     done()
                                 }
                             },
@@ -304,15 +318,9 @@ struct JobRowView: View {
                 }
 
                 // Completion code
-                if job.status == "accepted", let code = job.completionCode {
-                    HStack(spacing: 6) {
-                        Image(systemName: "lock.shield.fill")
-                            .foregroundColor(.green)
-                        Text("Completion Code: \(code)")
-                            .font(.subheadline.bold())
-                            .foregroundColor(.green)
-                    }
-                    .padding(.top, 8)
+                if job.status == "accepted" {
+                    CompletionCodeView(job: job)
+                        .padding(.top, 8)
                 }
             }
         }
@@ -320,6 +328,7 @@ struct JobRowView: View {
         .background(Color.white)
         .cornerRadius(14)
         .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
+        .statusPopup($statusPopup)
         .onAppear {
             updateRemainingTime()
             timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
@@ -375,6 +384,7 @@ struct CandidateRowView: View {
 
     @State private var isAccepting = false
     @State private var isRejecting = false
+    @State private var showCardChargeConfirm = false
 
     private var isBusy: Bool { isAccepting || isRejecting }
 
@@ -417,9 +427,10 @@ struct CandidateRowView: View {
                     if !isCandidateAccepted {
                         HStack(spacing: 10) {
                             Button {
-                                isAccepting = true
-                                onAccept {
-                                    isAccepting = false
+                                if job.paymentMethodValue == .card {
+                                    showCardChargeConfirm = true
+                                } else {
+                                    startAccept()
                                 }
                             } label: {
                                 Group {
@@ -476,6 +487,25 @@ struct CandidateRowView: View {
             }
         }
         .padding(.vertical, 4)
+        .alert("Accept and Pay?", isPresented: $showCardChargeConfirm) {
+            Button("Cancel", role: .cancel) { }
+            Button(String(format: "Pay £%.2f", job.paymentBreakdown.total)) {
+                startAccept()
+            }
+        } message: {
+            Text(String(
+                format: "Your saved card will be charged £%.2f now. The money is held securely until the job is completed, then £%.2f (85%%) goes to the worker. If you cancel the job before it's completed, you're refunded in full.",
+                job.paymentBreakdown.total,
+                job.paymentBreakdown.workerAmount
+            ))
+        }
+    }
+
+    private func startAccept() {
+        isAccepting = true
+        onAccept {
+            isAccepting = false
+        }
     }
 
     private func detailRow(_ label: String, value: String) -> some View {

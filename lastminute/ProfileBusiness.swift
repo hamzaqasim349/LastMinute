@@ -20,6 +20,8 @@ struct bizProfileView: View {
     @State private var phoneNumber = ""
     @State private var address = ""
     @State private var currentPlan = ""
+    @State private var paymentMethod: BusinessPaymentMethod?
+    @State private var subscriptionStatus: String?
     @State private var isEditing = false
     @State private var selectedItem: PhotosPickerItem? = nil
     @State private var isLoading = true
@@ -244,22 +246,49 @@ struct bizProfileView: View {
 
     private var planSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Current Plan")
+            Text("Payment & Plan")
                 .font(.headline)
                 .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
 
-            HStack {
-                Image(systemName: "creditcard.fill")
+            HStack(alignment: .top) {
+                Image(systemName: paymentMethod?.icon ?? "creditcard.fill")
                     .foregroundColor(accentBlue)
-                Text(currentPlan.isEmpty ? "Pay As You Go" : currentPlan.uppercased())
-                    .font(.subheadline.bold())
-                    .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
+                    .frame(width: 22)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(paymentMethod?.title ?? legacyPlanTitle)
+                        .font(.subheadline.bold())
+                        .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
+
+                    Text(planDescription)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
                 Spacer()
             }
         }
         .padding(16)
         .background(Color.white)
         .cornerRadius(14)
+    }
+
+    private var legacyPlanTitle: String {
+        currentPlan.isEmpty ? "Not set up" : currentPlan.uppercased()
+    }
+
+    private var planDescription: String {
+        switch paymentMethod {
+        case .card:
+            return "Card payment • 15% platform commission per paid job"
+        case .cash:
+            if let status = subscriptionStatus, status.lowercased() == "active" {
+                return "£30 monthly subscription • Active"
+            }
+            return "£30 monthly subscription • \(subscriptionStatus?.capitalized ?? "Inactive")"
+        case .none:
+            return "Complete your payment setup to start posting jobs"
+        }
     }
 
     // MARK: - Profile Field Helper
@@ -325,7 +354,14 @@ struct bizProfileView: View {
             email = data["email"] as? String ?? ""
             phoneNumber = data["phoneNumber"] as? String ?? ""
             address = data["address"] as? String ?? ""
-            currentPlan = data["plan"] as? String ?? "payg"
+
+            if let billing = BusinessBillingSnapshot(data) {
+                paymentMethod = billing.paymentMethod
+                subscriptionStatus = billing.subscriptionStatus
+                currentPlan = billing.paymentMethod?.rawValue ?? ""
+            } else {
+                currentPlan = data["plan"] as? String ?? ""
+            }
         }
     }
 
@@ -338,13 +374,12 @@ struct bizProfileView: View {
             "name": Name,
             "email": email,
             "phoneNumber": phoneNumber,
-            "address": address,
-            "postCode": "",
-            "plan": currentPlan,
-            "role": "business"
+            "address": address
         ]
 
-        db.collection("users").document(uid).setData(profileData) { error in
+        // Merge so billing fields written by the secure payment backend are
+        // never erased by a profile edit.
+        db.collection("users").document(uid).setData(profileData, merge: true) { error in
             if let error = error {
                 print("Error saving business profile: \(error)")
             }

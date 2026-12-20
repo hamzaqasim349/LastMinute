@@ -40,6 +40,11 @@ struct RootView: View {
                     
                 case .businessPaymentSelection:
                     PaymentPlanSelectionView()
+                        .environmentObject(authViewModel)
+                        .environmentObject(jobStore)
+                case .workerPayoutSetup:
+                    WorkerPayoutSetupView()
+                        .environmentObject(authViewModel)
                 case .loading:
                     ProgressView("Loading…")
                     
@@ -74,6 +79,7 @@ struct RootView: View {
                 case .paymentPlan:
                     PaymentPlanSelectionView()
                         .environmentObject(authViewModel)
+                        .environmentObject(jobStore)
                 case .workerDashboard(let userID):
                     MainView(currentUserID: userID)
                         .environmentObject(jobStore)

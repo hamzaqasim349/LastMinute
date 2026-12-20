@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	Add your Stripe *publishable* key here (pk_test_... or pk_live_...).
+	Publishable keys are safe to ship in an app, but are intentionally left
+	out of source control by default. The app shows a clear
+	"Stripe is not configured" message until this value is set.
+
+	You can also launch with the STRIPE_PUBLISHABLE_KEY environment variable
+	(Scheme > Run > Arguments > Environment Variables) instead of editing
+	this file.
+	-->
+	<key>StripePublishableKey</key>
+	<string>pk_test_51Uk9L7FKU8Uf0GMP1BgIh7uJbubBlpdSMs2LAJ6TiUk8F5O8kNzit9Qwg0mkTeqKWumqofaKrqz8qv5xejeSVrP700XHQh9lMm</string>
+</dict>
+</plist>

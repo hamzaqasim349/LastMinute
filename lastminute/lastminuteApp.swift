@@ -17,6 +17,7 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         FirebaseApp.configure()
+        StripeManager.shared.setup()
 
         let settings = FirestoreSettings()
         settings.cacheSettings = MemoryCacheSettings() // This disables persistence (no disk caching)

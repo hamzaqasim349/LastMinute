@@ -1,0 +1,187 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function protectedBillingFields() {
+      return [
+        'paymentPlan',
+        'paymentSetupCompleted',
+        'subscriptionStatus',
+        'subscriptionCurrentPeriodEnd',
+        'stripeCustomerId',
+        'stripeSubscriptionId',
+        'stripeDefaultPaymentMethodId',
+        'stripeConnectAccountId',
+        'connectOnboardingCompleted',
+        'connectDetailsSubmitted',
+        'connectChargesEnabled',
+        'connectPayoutsEnabled',
+        'connectTransfersActive',
+        'connectRequirementsDue',
+        'connectStatusUpdatedAt'
+      ];
+    }
+
+    // Written only by the payment backend (acceptJobCandidate, completeJob,
+    // cancelJob and the Stripe webhook). Accepting and completing a job move
+    // money, so the status fields are server-only too.
+    function protectedJobPaymentFields() {
+      return [
+        'status',
+        'acceptedWorkerId',
+        'acceptedCandidate',
+        'acceptedAt',
+        'completionCode',
+        'completedAt',
+        'acceptInProgress',
+        'paymentStatus',
+        'paidAt',
+        'heldAt',
+        'releasedAt',
+        'platformFee',
+        'workerPayout',
+        'paymentIntentId',
+        'stripeChargeId',
+        'payoutAccountId',
+        'transferId',
+        'payoutAttempts',
+        'payoutFailureReason',
+        'transactionId',
+        'paymentFailureReason'
+      ];
+    }
+
+    function immutableJobTerms() {
+      return [
+        'jobFee',
+        'paymentMethod'
+      ];
+    }
+
+    function currentUser() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function posterPaymentMethod() {
+      return currentUser().paymentMethod;
+    }
+
+    // Mirrors BusinessBillingSnapshot.hasAccess: card businesses need a saved
+    // card, cash businesses need a live £30/month subscription.
+    function businessHasAccess() {
+      let account = currentUser();
+      return account.get('role', '') == 'business'
+        && account.get('paymentSetupCompleted', false) == true
+        && account.get('stripeCustomerId', null) != null
+        && (
+          account.get('paymentMethod', '') == 'card' ||
+          (
+            account.get('paymentMethod', '') == 'cash' &&
+            account.get('subscriptionStatus', '') in ['active', 'trialing']
+          )
+        );
+    }
+
+    // A worker applying appends exactly one candidate entry for themselves
+    // (JobStore.applyToJob uses arrayUnion) and changes nothing else.
+    function isSelfApplication() {
+      let before = resource.data.get('candidates', []);
+      let after = request.resource.data.get('candidates', []);
+      return resource.data.get('status', '') == 'open'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['candidates'])
+        && after.size() == before.size() + 1
+        && after[after.size() - 1].id == request.auth.uid
+        && currentUser().get('role', '') == 'worker';
+    }
+
+    function immutableBillingFields() {
+      return [
+        'paymentMethod'
+      ];
+    }
+
+    match /users/{uid} {
+      // Everyone can read their own record. The only cross-account read in
+      // the app is a business listing workers (JobStore.fetchEligibleWorkers,
+      // which filters on role == "worker"), so business records - with their
+      // Stripe customer and subscription details - are never readable by
+      // other accounts.
+      allow read: if isOwner(uid)
+        || (
+          signedIn()
+          && resource.data.get('role', '') == 'worker'
+          && currentUser().get('role', '') == 'business'
+        );
+
+      allow create: if isOwner(uid)
+        && !request.resource.data.keys().hasAny(protectedBillingFields());
+
+      allow update: if isOwner(uid)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedBillingFields())
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(immutableBillingFields());
+
+      allow delete: if false;
+    }
+
+    match /businesses/{uid} {
+      allow read: if isOwner(uid);
+      allow create, update: if isOwner(uid);
+      allow delete: if false;
+    }
+
+    match /jobs/{jobId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && request.resource.data.postedBy == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.paymentStatus in ['unpaid', 'cash']
+        && request.resource.data.paymentMethod == posterPaymentMethod()
+        && businessHasAccess()
+        && !request.resource.data.keys().hasAny(
+          protectedJobPaymentFields().removeAll(['status', 'paymentStatus'])
+        );
+
+      allow update: if signedIn() && isSelfApplication();
+
+      // The poster can still edit the job's own details (for example when
+      // rejecting a candidate), but never its status, payment or terms.
+      allow update: if signedIn()
+        && request.auth.uid == resource.data.postedBy
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedJobPaymentFields())
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(immutableJobTerms());
+
+      // A job holding a card payment must be cancelled through the backend so
+      // the business is refunded (cancelJob).
+      allow delete: if signedIn()
+        && request.auth.uid == resource.data.postedBy
+        && resource.data.get('paymentStatus', '') != 'held';
+
+      // The completion code is visible to the business only. The worker
+      // enters it, and the backend checks it.
+      match /private/{docId} {
+        allow read: if signedIn()
+          && get(/databases/$(database)/documents/jobs/$(jobId)).data.postedBy == request.auth.uid;
+        allow write: if false;
+      }
+    }
+
+    // Transaction records are written exclusively by the payment backend.
+    match /transactions/{transactionId} {
+      allow read: if signedIn()
+        && (
+          resource.data.businessId == request.auth.uid ||
+          resource.data.workerId == request.auth.uid
+        );
+      allow write: if false;
+    }
+  }
+}

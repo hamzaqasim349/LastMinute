@@ -12,8 +12,11 @@ struct bPostNewJobForm: View {
     @State private var jobTitle = ""
     @State private var location = ""
     @State private var pay = ""
+    @State private var jobFee = ""
     @State private var selectedDate = Date()
     @State private var selectedTime = Date()
+    @State private var paymentMethod: BusinessPaymentMethod? = nil
+    @State private var paymentMethodLoadFailed = false
 
     @EnvironmentObject var jobStore: JobStore
     @EnvironmentObject var authViewModel: AuthViewModel
@@ -29,7 +32,23 @@ struct bPostNewJobForm: View {
     private let accentBlue = Color(red: 0.2, green: 0.4, blue: 0.8)
 
     var formIsValid: Bool {
-        !jobTitle.isEmpty && !location.isEmpty && !pay.isEmpty && !selectedSkills.isEmpty
+        !jobTitle.isEmpty &&
+        !location.isEmpty &&
+        !pay.isEmpty &&
+        !selectedSkills.isEmpty &&
+        (Double(jobFee) ?? 0) > 0 &&
+        resolvedPaymentMethod != nil
+    }
+
+    /// The account's payment method from signup. There is deliberately no
+    /// fallback: posting waits until it is known, so a job can never be saved
+    /// with the wrong method (the rules would reject it anyway).
+    private var resolvedPaymentMethod: BusinessPaymentMethod? {
+        paymentMethod ?? authViewModel.businessPaymentMethod
+    }
+
+    private var feeBreakdown: JobPaymentBreakdown {
+        JobPaymentBreakdown(total: Double(jobFee) ?? 0)
     }
 
     var body: some View {
@@ -79,6 +98,111 @@ struct bPostNewJobForm: View {
                                 .padding()
                                 .background(Color.white)
                                 .cornerRadius(12)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+
+                    // Payment Section
+                    VStack(alignment: .leading, spacing: 14) {
+                        sectionHeader("Payment")
+
+                        HStack(spacing: 12) {
+                            if let method = resolvedPaymentMethod {
+                                Image(systemName: method.icon)
+                                    .font(.system(size: 17))
+                                    .foregroundColor(accentBlue)
+                                    .frame(width: 24)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(method.title)
+                                        .font(.subheadline.bold())
+                                        .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
+                                    Text("Selected at business signup")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            } else if paymentMethodLoadFailed {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 17))
+                                    .foregroundColor(.orange)
+                                    .frame(width: 24)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Couldn't load your payment method")
+                                        .font(.subheadline.bold())
+                                        .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
+                                    Button("Try again") {
+                                        loadPaymentMethodIfNeeded()
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(accentBlue)
+                                }
+                            } else {
+                                ProgressView()
+                                    .frame(width: 24)
+
+                                Text("Loading your payment method...")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Spacer()
+                        }
+                        .padding(14)
+                        .background(Color.white)
+                        .cornerRadius(12)
+
+                        // Total fee field with currency
+                        HStack(spacing: 0) {
+                            TextField("", text: $jobFee, prompt: Text("Total Job Fee").foregroundColor(.gray.opacity(0.7)))
+                                .keyboardType(.decimalPad)
+                                .foregroundColor(.black)
+                                .padding()
+                                .onChange(of: jobFee) { newValue in
+                                    let filtered = newValue.filter { $0.isNumber || $0 == "." }
+                                    if filtered != newValue {
+                                        jobFee = filtered
+                                    }
+                                }
+
+                            Text("£")
+                                .foregroundColor(.gray)
+                                .padding(.trailing, 16)
+                        }
+                        .background(Color.white)
+                        .cornerRadius(12)
+
+                        Text("This is the total fee for the job. Your hourly pay rate is separate.")
+                            .font(.caption)
+                            .foregroundColor(.gray)
+                            .padding(.horizontal, 4)
+
+                        if resolvedPaymentMethod == .card {
+                            VStack(spacing: 8) {
+                                PaymentSummaryRow(title: "Job fee", value: String(format: "£%.2f", feeBreakdown.total))
+                                PaymentSummaryRow(title: "Platform fee (15%)", value: String(format: "£%.2f", feeBreakdown.platformFee))
+                                PaymentSummaryRow(
+                                    title: "Worker receives (85%)",
+                                    value: String(format: "£%.2f", feeBreakdown.workerAmount),
+                                    valueColor: .green
+                                )
+                            }
+                            .padding(14)
+                            .background(Color.white)
+                            .cornerRadius(12)
+                        } else if resolvedPaymentMethod == .cash {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "banknote.fill")
+                                    .font(.caption)
+                                    .foregroundColor(accentBlue)
+                                Text("You'll pay the worker directly in cash on completion. No 15% job commission applies.")
+                                    .font(.caption)
+                                    .foregroundColor(Color(red: 0.3, green: 0.4, blue: 0.55))
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.white)
+                            .cornerRadius(12)
                         }
                     }
                     .padding(.horizontal, 20)
@@ -172,9 +296,38 @@ struct bPostNewJobForm: View {
             }
         }
         .statusPopup($statusPopup)
+        .onAppear {
+            loadPaymentMethodIfNeeded()
+        }
     }
 
     // MARK: - Helpers
+
+    private func loadPaymentMethodIfNeeded() {
+        if let method = authViewModel.businessPaymentMethod {
+            paymentMethod = method
+            return
+        }
+
+        guard let uid = authViewModel.user?.uid else {
+            paymentMethodLoadFailed = true
+            return
+        }
+        paymentMethodLoadFailed = false
+        Firestore.firestore().collection("users").document(uid).getDocument { snapshot, _ in
+            let method = snapshot?.data()
+                .flatMap { BusinessBillingSnapshot($0) }?
+                .paymentMethod
+            DispatchQueue.main.async {
+                guard let method else {
+                    paymentMethodLoadFailed = true
+                    return
+                }
+                paymentMethod = method
+                authViewModel.businessPaymentMethod = method
+            }
+        }
+    }
 
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
@@ -193,7 +346,7 @@ struct bPostNewJobForm: View {
     // MARK: - Post Job
 
     private func postJob() {
-        guard !isPosting && formIsValid else { return }
+        guard !isPosting && formIsValid, let methodCopy = resolvedPaymentMethod else { return }
 
         isPosting = true
 
@@ -204,6 +357,7 @@ struct bPostNewJobForm: View {
         let payCopy = pay
         let dateCopy = selectedDate
         let timeCopy = selectedTime
+        let feeCopy = Double(jobFee) ?? 0
         let latitude: Double = 51.5074
         let longitude: Double = -0.1278
 
@@ -221,7 +375,10 @@ struct bPostNewJobForm: View {
             status: "open",
             geoLocation: geoPoint,
             requiredSkills: skillsCopy,
-            requiresDrivingLicense: requiresLicenseCopy
+            requiresDrivingLicense: requiresLicenseCopy,
+            paymentMethod: methodCopy,
+            jobFee: feeCopy,
+            paymentStatus: methodCopy == .card ? .unpaid : .cash
         )
 
         jobStore.addJob(newJob) { error in

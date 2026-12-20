@@ -49,6 +49,25 @@ struct WorkerJobDetailView: View {
                         detailRow(icon: "sterlingsign.circle.fill", label: "Pay", value: "\(job.pay) /hr")
                         detailRow(icon: "calendar", label: "Date", value: formattedDate(job.date))
                         detailRow(icon: "clock", label: "Time", value: job.time)
+                        detailRow(
+                            icon: job.workerPaymentIcon,
+                            label: "Payment",
+                            value: job.paymentMethodValue == .card ? "Card" : "Cash"
+                        )
+
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.caption)
+                                .foregroundColor(accentBlue)
+                                .frame(width: 16)
+                            VStack(alignment: .leading, spacing: 4) {
+                                WorkerPaymentLabel(job: job)
+                                Text(job.workerPaymentExplanation)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
 
                         if !job.requiredSkills.isEmpty {
                             HStack(alignment: .top, spacing: 8) {

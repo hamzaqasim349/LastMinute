@@ -316,6 +316,8 @@ struct MainView: View {
                 Label(job.time, systemImage: "clock")
                     .font(.caption)
                     .foregroundColor(.secondary)
+
+                WorkerPaymentLabel(job: job)
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)

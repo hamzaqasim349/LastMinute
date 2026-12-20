@@ -16,6 +16,7 @@ struct JobDetailView: View {
     @State private var expandedCandidateID: String? = nil
     @State private var remainingTime: TimeInterval = 0
     @State private var timer: Timer? = nil
+    @State private var statusPopup: StatusPopupData?
 
     var body: some View {
         ZStack {
@@ -37,6 +38,30 @@ struct JobDetailView: View {
                         detailRow(icon: "calendar", label: "Date", value: formattedDate(job.date))
                         detailRow(icon: "clock", label: "Time", value: job.time)
                         detailRow(icon: "briefcase.fill", label: "Status", value: job.status.capitalized)
+
+                        if let method = job.paymentMethodValue {
+                            detailRow(
+                                icon: method.icon,
+                                label: "Payment Method",
+                                value: method == .card
+                                    ? "Card • £\(String(format: "%.2f", job.resolvedJobFee)) total"
+                                    : "Cash on completion"
+                            )
+                        }
+
+                        if job.paymentMethodValue == .card {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "creditcard.fill")
+                                    .font(.caption)
+                                    .foregroundColor(accentBlue)
+                                    .frame(width: 16)
+                                Text(job.paymentStatusValue == .held
+                                     ? "The job fee was charged to your card and is held securely. When the worker enters the completion code, 85% is sent to them automatically and 15% is the platform fee."
+                                     : "Your saved card is charged when you accept a worker. The money is held until the job is completed, then 85% goes to the worker and 15% is the platform fee.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
 
                         if !job.requiredSkills.isEmpty {
                             HStack(alignment: .top, spacing: 8) {
@@ -95,14 +120,8 @@ struct JobDetailView: View {
                     .cornerRadius(14)
 
                     // Completion code
-                    if job.status == "accepted", let code = job.completionCode {
-                        HStack(spacing: 8) {
-                            Image(systemName: "lock.shield.fill")
-                                .foregroundColor(.green)
-                            Text("Completion Code: \(code)")
-                                .font(.headline)
-                                .foregroundColor(.green)
-                        }
+                    if job.status == "accepted" {
+                        CompletionCodeView(job: job, font: .headline)
                         .padding(16)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.white)
@@ -127,10 +146,8 @@ struct JobDetailView: View {
                                         }
                                     },
                                     onAccept: { done in
-                                        jobStore.acceptCandidate(job: job, candidate: candidate) { error in
-                                            if let error = error {
-                                                print("Error: \(error.localizedDescription)")
-                                            }
+                                        Task {
+                                            statusPopup = await JobActions.accept(job: job, candidate: candidate)
                                             done()
                                         }
                                     },
@@ -160,6 +177,7 @@ struct JobDetailView: View {
                 .padding(.bottom, 20)
             }
         }
+        .statusPopup($statusPopup)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {

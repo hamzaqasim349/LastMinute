@@ -96,6 +96,8 @@ struct CurrentJobsView: View {
                 detailRow(icon: "sterlingsign.circle.fill", text: "\(job.pay) /hr")
                 detailRow(icon: "calendar", text: formattedDate(job.date))
                 detailRow(icon: "clock", text: job.time)
+                WorkerPaymentLabel(job: job)
+                    .padding(.top, 2)
             }
 
             Divider()
@@ -141,28 +143,26 @@ struct CurrentJobsView: View {
 
     func verifyCode() {
         guard let job = selectedJob else { return }
+        let code = enteredCode.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Close the code-entry dialog first
         showCodeEntry = false
 
-        if enteredCode.uppercased() == job.completionCode?.uppercased() {
-            let jobRef = Firestore.firestore().collection("jobs").document(job.id)
+        guard !code.isEmpty else {
+            statusPopup = StatusPopupData(kind: .error, title: "Enter the Code", message: "Ask the business for the completion code, then enter it here.")
+            return
+        }
 
-            jobRef.updateData(["status": "completed"]) { error in
-                DispatchQueue.main.async {
-                    if let error = error {
-                        statusPopup = StatusPopupData(kind: .error, title: "Error", message: "Could not mark job complete: \(error.localizedDescription)")
-                    } else {
-                        jobStore.workerActiveJobs.removeAll { $0.id == job.id }
-                        jobStore.activeJobs.removeAll { $0.id == job.id }
-                        statusPopup = StatusPopupData(kind: .success, title: "Job Completed", message: "The job has been marked as complete.")
-                    }
-                    selectedJob = nil
-                    enteredCode = ""
-                }
+        // The backend checks the code (workers can't read it) and, for card
+        // jobs, sends the worker's 85% share automatically.
+        Task { @MainActor in
+            let outcome = await JobActions.complete(job: job, code: code)
+            if outcome.success {
+                jobStore.workerActiveJobs.removeAll { $0.id == job.id }
+                jobStore.activeJobs.removeAll { $0.id == job.id }
             }
-        } else {
-            statusPopup = StatusPopupData(kind: .error, title: "Incorrect Code", message: "The completion code you entered is incorrect. Please try again.")
+            statusPopup = outcome.popup
+            selectedJob = nil
             enteredCode = ""
         }
     }

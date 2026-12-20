@@ -60,6 +60,20 @@ struct Job: Identifiable, Equatable {
     var acceptedWorkerId: String? = nil
     var expiryDate: Date? = nil
     var createdAt: Date? = nil
+    var completedAt: Date? = nil
+
+    // Payment metadata. These fields are written by the payment backend or by
+    // the job completion flow; card money movement is never handled on-device.
+    var paymentMethod: String = BusinessPaymentMethod.cash.rawValue
+    var jobFee: Double? = nil
+    var paymentStatus: String? = nil
+    var paymentIntentId: String? = nil
+    var platformFee: Double? = nil
+    var workerPayout: Double? = nil
+    var paidAt: Date? = nil
+    var paymentFailureReason: String? = nil
+    var payoutFailureReason: String? = nil
+    var transactionId: String? = nil
     
     var timeUntilExpiry: TimeInterval? {
             guard let expiryDate = expiryDate else { return nil }
@@ -76,7 +90,10 @@ struct Job: Identifiable, Equatable {
             lhs.status == rhs.status &&
             lhs.candidates == rhs.candidates &&
             lhs.acceptedCandidate == rhs.acceptedCandidate &&
-            lhs.completionCode == rhs.completionCode
+            lhs.completionCode == rhs.completionCode &&
+            lhs.paymentMethod == rhs.paymentMethod &&
+            lhs.paymentStatus == rhs.paymentStatus &&
+            lhs.jobFee == rhs.jobFee
     }
     
     // Updated memberwise initializer including completionCode
@@ -89,12 +106,15 @@ struct Job: Identifiable, Equatable {
         time: String,
         postedBy: String,
         status: String,
-    geoLocation: GeoPoint,
+        geoLocation: GeoPoint,
         candidates: [Candidate]? = nil,
         acceptedCandidate: Candidate? = nil,
         completionCode: String? = nil,
-        requiredSkills: [String] = [],          // NEW
-            requiresDrivingLicense: Bool = false    //
+        requiredSkills: [String] = [],
+        requiresDrivingLicense: Bool = false,
+        paymentMethod: BusinessPaymentMethod = .cash,
+        jobFee: Double? = nil,
+        paymentStatus: JobPaymentStatus? = nil
     ) {
         self.id = id
         self.title = title
@@ -108,6 +128,11 @@ struct Job: Identifiable, Equatable {
         self.acceptedCandidate = acceptedCandidate
         self.completionCode = completionCode
         self.geoLocation = geoLocation
+        self.requiredSkills = requiredSkills
+        self.requiresDrivingLicense = requiresDrivingLicense
+        self.paymentMethod = paymentMethod.rawValue
+        self.jobFee = jobFee
+        self.paymentStatus = paymentStatus?.rawValue
     }
     
     // Convert to dictionary for Firestore including completionCode
@@ -120,10 +145,39 @@ struct Job: Identifiable, Equatable {
             "time": time,
             "postedBy": postedBy,
             "status": status,
-            "requiredSkills": requiredSkills,                   // NEW
+            "requiredSkills": requiredSkills,
             "requiresDrivingLicense": requiresDrivingLicense,
-            "geoLocation": geoLocation
+            "geoLocation": geoLocation,
+            "paymentMethod": paymentMethod
         ]
+
+        if let jobFee {
+            dict["jobFee"] = jobFee
+        }
+        if let paymentStatus {
+            dict["paymentStatus"] = paymentStatus
+        }
+        if let completedAt {
+            dict["completedAt"] = Timestamp(date: completedAt)
+        }
+        if let paidAt {
+            dict["paidAt"] = Timestamp(date: paidAt)
+        }
+        if let paymentIntentId {
+            dict["paymentIntentId"] = paymentIntentId
+        }
+        if let platformFee {
+            dict["platformFee"] = platformFee
+        }
+        if let workerPayout {
+            dict["workerPayout"] = workerPayout
+        }
+        if let paymentFailureReason {
+            dict["paymentFailureReason"] = paymentFailureReason
+        }
+        if let transactionId {
+            dict["transactionId"] = transactionId
+        }
         
         if let candidates = candidates {
             dict["candidates"] = candidates.map { $0.toDictionary() }
@@ -173,6 +227,48 @@ struct Job: Identifiable, Equatable {
         self.status = status
         self.geoLocation = data["geoLocation"] as? GeoPoint ?? GeoPoint(latitude: 0, longitude: 0)
         self.completionCode = data["completionCode"] as? String
+        self.requiredSkills = data["requiredSkills"] as? [String] ?? []
+        self.requiresDrivingLicense = data["requiresDrivingLicense"] as? Bool ?? false
+        self.acceptedWorkerId = data["acceptedWorkerId"] as? String
+        self.paymentMethod = data["paymentMethod"] as? String ?? BusinessPaymentMethod.cash.rawValue
+        self.paymentStatus = data["paymentStatus"] as? String
+        self.paymentIntentId = data["paymentIntentId"] as? String
+        self.paymentFailureReason = data["paymentFailureReason"] as? String
+        self.payoutFailureReason = data["payoutFailureReason"] as? String
+        self.transactionId = data["transactionId"] as? String
+
+        if let fee = data["jobFee"] as? Double {
+            self.jobFee = fee
+        } else if let fee = data["jobFee"] as? NSNumber {
+            self.jobFee = fee.doubleValue
+        }
+
+        if let fee = data["platformFee"] as? Double {
+            self.platformFee = fee
+        } else if let fee = data["platformFee"] as? NSNumber {
+            self.platformFee = fee.doubleValue
+        }
+
+        if let payout = data["workerPayout"] as? Double {
+            self.workerPayout = payout
+        } else if let payout = data["workerPayout"] as? NSNumber {
+            self.workerPayout = payout.doubleValue
+        }
+
+        if let completedTimestamp = data["completedAt"] as? Timestamp {
+            self.completedAt = completedTimestamp.dateValue()
+        }
+        if let paidTimestamp = data["paidAt"] as? Timestamp {
+            self.paidAt = paidTimestamp.dateValue()
+        }
+
+        // Older completed jobs did not have a payment status. Treat card jobs
+        // as awaiting payment and cash jobs as settled in cash.
+        if self.paymentStatus == nil, status == "completed" {
+            self.paymentStatus = self.paymentMethod == BusinessPaymentMethod.card.rawValue
+                ? JobPaymentStatus.pending.rawValue
+                : JobPaymentStatus.cash.rawValue
+        }
         
         if let expiryTimestamp = data["expiryDate"] as? Timestamp {
                 self.expiryDate = expiryTimestamp.dateValue()
@@ -389,8 +485,10 @@ class JobStore: ObservableObject {
                         self.businessadvertisedJobs = businessJobs
                             .filter { $0.status == "open" && ($0.expiryDate ?? Date.distantFuture) > now }
                             .sorted { self.jobSortKey($0) > self.jobSortKey($1) }
+                        // Accepted jobs stay visible after the listing expires:
+                        // they may hold a card payment until completion.
                         self.businessAcceptedJobs   = businessJobs
-                            .filter { $0.status == "accepted" && ($0.expiryDate ?? Date.distantFuture) > now }
+                            .filter { $0.status == "accepted" }
                             .sorted { self.jobSortKey($0) > self.jobSortKey($1) }
                         self.activeJobs = self.businessAcceptedJobs + self.workerActiveJobs
                         
@@ -406,9 +504,9 @@ class JobStore: ObservableObject {
             .whereField("status", isEqualTo: "accepted")
             .addSnapshotListener { snapshot, error in
                 guard let documents = snapshot?.documents else { return }
-                let now = Date() // <-- Define 'now' here, inside the closure
+                // No expiry filter: an accepted job must stay completable
+                // after its 24-hour listing window.
                 let workerJobs = documents.compactMap { Job(id: $0.documentID, data: $0.data()) }
-                    .filter { ($0.expiryDate ?? Date.distantFuture) > now }
                 DispatchQueue.main.async {
                     self.workerActiveJobs = workerJobs
                     // Merge only accepted business jobs + worker accepted jobs
@@ -506,35 +604,24 @@ class JobStore: ObservableObject {
     }
     
     
-    // Mark a job as completed
-    func completeJob(_ job: Job, completion: ((Error?) -> Void)? = nil) {
-        db.collection("jobs").document(job.id).updateData(["status": "completed"]) { error in
-            if let error = error {
-                print("Error updating job status: \(error.localizedDescription)")
-                completion?(error)
-            } else {
-                print("Job marked as completed: \(job.id)")
-                completion?(nil)
+    // Jobs are accepted, completed and cancelled by the payment backend
+    // (see JobActions), because those steps move money for card jobs.
+
+    // Cancel a job through the backend (refunding any held card payment),
+    // then cache it locally. Reports a popup to show, if any.
+    func deleteJob(_ job: Job, completion: ((StatusPopupData?) -> Void)? = nil) {
+        Task { @MainActor in
+            let popup = await JobActions.cancel(job: job)
+            if popup?.kind != .error {
+                self.deletedJobs.append(job)
+                self.businessadvertisedJobs.removeAll { $0.id == job.id }
+                self.businessAcceptedJobs.removeAll { $0.id == job.id }
+                self.activeJobs.removeAll { $0.id == job.id }
             }
+            completion?(popup)
         }
     }
-    
-    // Delete a job document and cache it locally
-    func deleteJob(_ job: Job, completion: ((Error?) -> Void)? = nil) {
-        db.collection("jobs").document(job.id).delete { error in
-            if let error = error {
-                print("Error deleting job: \(error.localizedDescription)")
-                completion?(error)
-            } else {
-                DispatchQueue.main.async {
-                    self.deletedJobs.append(job)
-                    print("Job deleted and added to deletedJobs: \(job.id)")
-                }
-                completion?(nil)
-            }
-        }
-    }
-    
+
     // Apply a candidate to a job, preventing duplicates using a transaction
     func applyToJob(job: Job, candidate: Candidate, completion: ((Error?) -> Void)? = nil) {
         let jobRef = db.collection("jobs").document(job.id)
@@ -583,38 +670,6 @@ class JobStore: ObservableObject {
         }
     }
     
-    // Accept a candidate for a job and generate a completion code
-    func acceptCandidate(job: Job, candidate: Candidate, completion: ((Error?) -> Void)? = nil) {
-        let jobRef = db.collection("jobs").document(job.id)
-        
-        let acceptedData: [String: Any] = [
-            "id": candidate.id,
-            "name": candidate.name,
-            "surname": candidate.surname,
-            "experience": candidate.experience,
-            "age": candidate.age,
-            "number": candidate.number
-        ]
-        
-        let code = generateCompletionCode()
-        
-        jobRef.updateData([
-            "status": "accepted",
-            "acceptedCandidate": acceptedData,
-            "acceptedWorkerId": candidate.id,
-            "completionCode": code
-        ]) { error in
-            if let error = error {
-                print("Error accepting candidate: \(error.localizedDescription)")
-                completion?(error)
-                return
-            }
-            
-            print("Candidate accepted successfully")
-            completion?(nil)
-        }
-    }
-
     // Reject a candidate by removing them from the job's candidates list
     func rejectCandidate(job: Job, candidate: Candidate, completion: ((Error?) -> Void)? = nil) {
         let jobRef = db.collection("jobs").document(job.id)
@@ -819,31 +874,5 @@ class JobStore: ObservableObject {
         }
     }
     
-    
-    // Generates a random 6-character alphanumeric code
-    func generateCompletionCode(length: Int = 6) -> String {
-        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-        return String((0..<length).map{ _ in letters.randomElement()! })
-    }
-    
-    // Verify completion code input and mark job as completed if matched
-    func verifyCompletionCode(job: Job, inputCode: String, completion: ((Bool, Error?) -> Void)? = nil) {
-        guard let correctCode = job.completionCode else {
-            completion?(false, NSError(domain: "", code: 400, userInfo: [NSLocalizedDescriptionKey: "No completion code found."]))
-            return
-        }
-        
-        if inputCode.uppercased() == correctCode.uppercased() {
-            self.completeJob(job) { error in
-                if let error = error {
-                    completion?(false, error)
-                } else {
-                    completion?(true, nil)
-                }
-            }
-        } else {
-            completion?(false, NSError(domain: "", code: 401, userInfo: [NSLocalizedDescriptionKey: "Incorrect code."]))
-        }
-    }
     
 }

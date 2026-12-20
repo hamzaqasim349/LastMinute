@@ -39,6 +39,7 @@ struct SignUpView: View {
     // Business fields
     @State private var requiredSkills: Set<String> = []
     @State private var requiresDrivingLicense = false
+    @State private var selectedPaymentMethod: BusinessPaymentMethod? = nil
 
     // State
     @State private var emailError: String?
@@ -50,16 +51,22 @@ struct SignUpView: View {
     @FocusState private var emailFieldFocused: Bool
 
     var isFormValid: Bool {
-        !firstName.isEmpty &&
-        !lastName.isEmpty &&
-        !address.isEmpty &&
-        !postCode.isEmpty &&
-        !country.isEmpty &&
-        !mobileNumber.isEmpty &&
-        !email.isEmpty &&
-        !password.isEmpty &&
-        isValidEmail(email.trimmingCharacters(in: .whitespaces)) &&
-        password.count >= 6
+        let baseValid =
+            !firstName.isEmpty &&
+            !lastName.isEmpty &&
+            !address.isEmpty &&
+            !postCode.isEmpty &&
+            !country.isEmpty &&
+            !mobileNumber.isEmpty &&
+            !email.isEmpty &&
+            !password.isEmpty &&
+            isValidEmail(email.trimmingCharacters(in: .whitespaces)) &&
+            password.count >= 6
+
+        if role == .business {
+            return baseValid && selectedPaymentMethod != nil
+        }
+        return baseValid
     }
 
     var filteredCountries: [String] {
@@ -322,6 +329,40 @@ struct SignUpView: View {
                 .background(Color.white.opacity(0.85))
                 .cornerRadius(12)
                 .tint(Color(red: 0.2, green: 0.4, blue: 0.8))
+
+            Text("Payment Method")
+                .font(.headline)
+                .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
+                .padding(.top, 8)
+
+            Text("Choose how you'll pay the workers you hire. You'll add your card securely through Stripe on the next step.")
+                .font(.caption)
+                .foregroundColor(Color(red: 0.3, green: 0.4, blue: 0.55))
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(spacing: 10) {
+                ForEach(BusinessPaymentMethod.allCases) { method in
+                    PaymentMethodSelectionCard(
+                        method: method,
+                        isSelected: selectedPaymentMethod == method
+                    ) {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            selectedPaymentMethod = method
+                        }
+                    }
+                }
+            }
+
+            if selectedPaymentMethod == nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                    Text("Select a payment method to continue")
+                        .font(.caption)
+                }
+                .foregroundColor(Color(red: 0.2, green: 0.4, blue: 0.8))
+                .padding(.horizontal, 4)
+            }
         }
         .padding(.horizontal, 28)
         .padding(.top, 20)
@@ -402,6 +443,8 @@ struct SignUpView: View {
             if role == .business {
                 userData["requiredSkills"] = Array(requiredSkills)
                 userData["requiresDrivingLicense"] = requiresDrivingLicense
+                userData["paymentMethod"] = selectedPaymentMethod?.rawValue ?? BusinessPaymentMethod.card.rawValue
+                userData["createdAt"] = FieldValue.serverTimestamp()
             }
 
             db.collection("users").document(uid).setData(userData) { error in
@@ -422,9 +465,15 @@ struct SignUpView: View {
                     self.jobStore.startListeners(for: uid, userRole: role.rawValue)
 
                     if role == .business {
-                        self.path.append(SignUpRoute.paymentPlan)
+                        // Signup is only complete after the Stripe setup/subscription
+                        // succeeds, so send the business to the secure payment step.
+                        self.authViewModel.businessPaymentMethod = self.selectedPaymentMethod
+                        self.authViewModel.currentScreen = .businessPaymentSelection
                     } else {
-                        self.path.append(SignUpRoute.workerDashboard(userID: uid))
+                        // Signup finishes with connecting a Stripe payout
+                        // account for the worker's earnings.
+                        self.path = NavigationPath()
+                        self.authViewModel.currentScreen = .workerPayoutSetup
                     }
                 }
             }

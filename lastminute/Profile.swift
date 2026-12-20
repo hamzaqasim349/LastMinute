@@ -12,6 +12,7 @@ struct ProfileView: View {
     @Binding var profileImage: Image?
     @EnvironmentObject var authViewModel: AuthViewModel
     @EnvironmentObject var jobStore: JobStore
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedItem: PhotosPickerItem? = nil
     @State private var experience = ""
@@ -23,6 +24,9 @@ struct ProfileView: View {
     @State private var isEditing = false
     @State private var showSaveAlert = false
     @State private var showChangePassword = false
+    @State private var connectStatus: WorkerConnectStatus?
+    @State private var isPayoutLoading = false
+    @State private var payoutPopup: StatusPopupData?
 
     let allSkills = ["Cashier", "Delivery Driver", "Stock Replenisher", "Waiter", "Cook/Chef"]
     @State private var selectedSkills: Set<String> = []
@@ -41,6 +45,7 @@ struct ProfileView: View {
                         profilePictureSection
                         personalDetailsSection
                         characteristicsSection
+                        payoutsSection
                         securitySection
 
                         if isEditing {
@@ -104,16 +109,179 @@ struct ProfileView: View {
             }
             .onAppear {
                 loadProfile()
+                loadConnectStatus()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    loadConnectStatus()
+                }
             }
             .alert("Profile Saved", isPresented: $showSaveAlert) {
                 Button("Ok", role: .cancel) { }
             } message: {
                 Text("Your profile has been updated successfully.")
             }
+            .statusPopup($payoutPopup)
             .sheet(isPresented: $showChangePassword) {
                 ChangePasswordView()
             }
         }
+    }
+
+    // MARK: - Payouts Section
+
+    private var payoutsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Payouts")
+                .font(.headline)
+                .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
+
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: payoutStatusIcon)
+                    .foregroundColor(payoutStatusColor)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(payoutStatusTitle)
+                        .font(.subheadline.bold())
+                        .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
+                    Text(payoutStatusMessage)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Spacer()
+            }
+            .padding()
+            .background(Color(red: 0.96, green: 0.97, blue: 0.98))
+            .cornerRadius(10)
+
+            Button {
+                Task { await startPayoutOnboarding() }
+            } label: {
+                HStack(spacing: 8) {
+                    if isPayoutLoading {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: connectStatus?.canReceivePayments == true ? "arrow.clockwise" : "banknote.fill")
+                            .font(.caption)
+                    }
+                    Text(payoutButtonTitle)
+                        .font(.subheadline.bold())
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(accentBlue)
+                .foregroundColor(.white)
+                .cornerRadius(10)
+            }
+            .disabled(isPayoutLoading)
+        }
+        .padding(20)
+        .background(Color.white)
+        .cornerRadius(14)
+    }
+
+    private var payoutStatusIcon: String {
+        guard let status = connectStatus else { return "banknote" }
+        if status.canReceivePayments { return "checkmark.seal.fill" }
+        if status.detailsSubmitted { return "clock.fill" }
+        return "exclamationmark.circle.fill"
+    }
+
+    private var payoutStatusColor: Color {
+        guard let status = connectStatus else { return .gray }
+        if status.canReceivePayments { return .green }
+        if status.detailsSubmitted { return .orange }
+        return accentBlue
+    }
+
+    private var payoutStatusTitle: String {
+        guard let status = connectStatus else { return "Payouts not set up" }
+        if status.canReceivePayments { return "Stripe payouts connected" }
+        if status.detailsSubmitted { return "Verification in progress" }
+        return "Payouts not set up"
+    }
+
+    private var payoutStatusMessage: String {
+        guard let status = connectStatus else {
+            return "Connect a Stripe account to receive your 85% share of card-paid jobs."
+        }
+        if status.canReceivePayments {
+            return "You're ready to receive secure card payments from businesses."
+        }
+        if status.detailsSubmitted {
+            return "Stripe is verifying your details. Tap refresh once onboarding is complete."
+        }
+        return "Connect a Stripe account to receive your 85% share of card-paid jobs."
+    }
+
+    private var payoutButtonTitle: String {
+        guard let status = connectStatus else { return "Set Up Payouts" }
+        if status.canReceivePayments { return "Refresh Payout Status" }
+        if status.detailsSubmitted { return "Refresh Payout Status" }
+        return "Set Up Payouts"
+    }
+
+    private func loadConnectStatus() {
+        guard let uid = authViewModel.user?.uid else { return }
+        Firestore.firestore().collection("users").document(uid).getDocument { snapshot, _ in
+            guard let data = snapshot?.data(),
+                  let status = WorkerConnectStatus(data) else { return }
+            DispatchQueue.main.async {
+                connectStatus = status
+            }
+        }
+    }
+
+    private func startPayoutOnboarding() async {
+        guard !isPayoutLoading else { return }
+        isPayoutLoading = true
+
+        // If onboarding is already complete just reconcile the latest status.
+        if let status = connectStatus, status.detailsSubmitted {
+            do {
+                let refreshed = try await PaymentService.shared.refreshConnectStatus()
+                connectStatus = refreshed
+                payoutPopup = StatusPopupData(
+                    kind: refreshed.canReceivePayments ? .success : .info,
+                    title: refreshed.canReceivePayments ? "Payouts Ready" : "Verification Pending",
+                    message: refreshed.canReceivePayments
+                        ? "Your Stripe account is ready to receive transfers."
+                        : "Stripe is still verifying your account. Please check again shortly."
+                )
+            } catch {
+                payoutPopup = StatusPopupData(kind: .error, title: "Payout Error", message: error.localizedDescription)
+            }
+            isPayoutLoading = false
+            return
+        }
+
+        do {
+            let link = try await PaymentService.shared.createConnectOnboardingLink()
+            if link.alreadyOnboarded {
+                let refreshed = try await PaymentService.shared.refreshConnectStatus()
+                connectStatus = refreshed
+                payoutPopup = StatusPopupData(
+                    kind: refreshed.canReceivePayments ? .success : .info,
+                    title: refreshed.canReceivePayments ? "Payouts Ready" : "Verification Pending",
+                    message: refreshed.canReceivePayments
+                        ? "Your Stripe account is ready to receive transfers."
+                        : "Stripe is still verifying your account. Please check again shortly."
+                )
+            } else if let url = link.url {
+                StripeManager.shared.openExternalURL(url)
+                payoutPopup = StatusPopupData(
+                    kind: .info,
+                    title: "Complete Payout Setup",
+                    message: "Finish onboarding in the secure Stripe page, then return to the app."
+                )
+            }
+        } catch {
+            payoutPopup = StatusPopupData(kind: .error, title: "Payout Error", message: error.localizedDescription)
+        }
+
+        isPayoutLoading = false
     }
 
     // MARK: - Security Section

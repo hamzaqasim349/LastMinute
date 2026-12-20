@@ -1,0 +1,24 @@
+.DS_Store
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+project.xcworkspace/xcuserdata/
+
+# Firebase Functions
+functions/node_modules/
+functions/.env
+functions/*.log
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+
+# Local secrets / configuration
+Secrets.xcconfig
+*.local.xcconfig
+
+# Firebase CLI deploy cache
+.firebase/
+
+# Shared code archives
+*.zip

@@ -29,6 +29,7 @@ enum AppScreen: Equatable {
     case workerDashboard
     case businessDashboard
     case businessPaymentSelection
+    case workerPayoutSetup
     case profileView
     
     static func == (lhs: AppScreen, rhs: AppScreen) -> Bool {
@@ -37,7 +38,8 @@ enum AppScreen: Equatable {
              (.loading, .loading),
              (.workerDashboard, .workerDashboard),
              (.businessDashboard, .businessDashboard),
-             (.businessPaymentSelection, .businessPaymentSelection):
+             (.businessPaymentSelection, .businessPaymentSelection),
+             (.workerPayoutSetup, .workerPayoutSetup):
             return true
         case let (.signUp(role1), .signUp(role2)):
             return role1 == role2
@@ -53,9 +55,12 @@ class AuthViewModel: ObservableObject {
     @Published var userRole: UserRole = .unknown
     @Published var isLoading = false
     @Published var currentScreen: AppScreen = .loading
+    @Published var businessPaymentMethod: BusinessPaymentMethod?
+    @Published var businessBillingSnapshot: BusinessBillingSnapshot?
     @Published var locationManager = LocationManager() // inject
     
     private var authStateListenerHandle: AuthStateDidChangeListenerHandle?
+    private var billingListener: ListenerRegistration?
     let jobStore: JobStore  // make accessible publicly for SignUpView
     
     init(jobStore: JobStore = JobStore()) {
@@ -107,15 +112,30 @@ class AuthViewModel: ObservableObject {
         } else {
             switch userRole {
             case .worker:
-                currentScreen = .workerDashboard
+                // Workers must connect a Stripe payout account before they
+                // can use the app, so card-job earnings can reach them.
+                currentScreen = await workerHasPayoutAccount(uid: user!.uid)
+                    ? .workerDashboard
+                    : .workerPayoutSetup
             case .business:
                 do {
-                    let hasPaymentPlan = try await fetchPaymentPlanCompleted(uid: user!.uid)
-                    currentScreen = hasPaymentPlan ? .businessDashboard : .businessPaymentSelection
+                    var billing = try await fetchBusinessBilling(uid: user!.uid)
+                    // Cash access depends on a live subscription, so reconcile
+                    // with Stripe on launch. This prevents a delayed webhook
+                    // from leaving stale dashboard access after a cancellation.
+                    if billing.paymentMethod == .cash,
+                       let remote = try? await PaymentService.shared.syncBusinessBilling() {
+                        billing = remote
+                    }
+                    businessPaymentMethod = billing.paymentMethod
+                    businessBillingSnapshot = billing
+                    currentScreen = billing.hasAccess ? .businessDashboard : .businessPaymentSelection
                 } catch {
-                    print("❌ Failed to fetch payment plan status: \(error.localizedDescription)")
+                    print("❌ Failed to fetch billing status: \(error.localizedDescription)")
+                    // Fail closed: never allow access when billing state is unknown.
                     currentScreen = .businessPaymentSelection
                 }
+                startBillingListener(uid: user!.uid)
             case .unknown:
                 currentScreen = .loading
             }
@@ -123,6 +143,19 @@ class AuthViewModel: ObservableObject {
         print("🧭 Navigated to screen: \(currentScreen)")
     }
     
+    private func workerHasPayoutAccount(uid: String) async -> Bool {
+        let snapshot = try? await Firestore.firestore().collection("users").document(uid).getDocument()
+        let data = snapshot?.data() ?? [:]
+        return data["stripeConnectAccountId"] as? String != nil
+            && data["connectDetailsSubmitted"] as? Bool == true
+    }
+
+    /// Called once Stripe reports the worker's payout details are submitted.
+    func finishWorkerPayoutSetup() {
+        guard userRole == .worker else { return }
+        currentScreen = .workerDashboard
+    }
+
     func fetchUserRole(uid: String) async throws -> UserRole {
         let db = Firestore.firestore()
         let snapshot = try await db.collection("users").document(uid).getDocument()
@@ -138,14 +171,79 @@ class AuthViewModel: ObservableObject {
         return resolved
     }
     
-    func fetchPaymentPlanCompleted(uid: String) async throws -> Bool {
+    func fetchBusinessBilling(uid: String) async throws -> BusinessBillingSnapshot {
         let db = Firestore.firestore()
         let doc = try await db.collection("users").document(uid).getDocument()
         guard let data = doc.data(),
-              let paymentPlan = data["paymentPlan"] as? String else {
-            return false
+              let billing = BusinessBillingSnapshot(data) else {
+            throw NSError(
+                domain: "lastminute.billing",
+                code: 404,
+                userInfo: [NSLocalizedDescriptionKey: "Business billing profile not found."]
+            )
         }
-        return !paymentPlan.isEmpty
+        return billing
+    }
+
+    func fetchPaymentPlanCompleted(uid: String) async throws -> Bool {
+        let billing = try await fetchBusinessBilling(uid: uid)
+        return billing.paymentSetupCompleted
+    }
+
+    /// Re-reads billing state after returning from Stripe and routes the user
+    /// to the dashboard only when the account is fully set up.
+    func refreshBusinessAccess() async {
+        guard let uid = user?.uid, userRole == .business else { return }
+        do {
+            let billing = try await fetchBusinessBilling(uid: uid)
+            businessPaymentMethod = billing.paymentMethod
+            businessBillingSnapshot = billing
+            currentScreen = billing.hasAccess ? .businessDashboard : .businessPaymentSelection
+        } catch {
+            print("❌ Failed to refresh billing status: \(error.localizedDescription)")
+            currentScreen = .businessPaymentSelection
+        }
+        startBillingListener(uid: uid)
+    }
+
+    /// Watches the business's billing fields, which only the payment backend
+    /// writes (Stripe webhooks for renewals, failures and cancellations). If
+    /// access lapses while the dashboard is open, route back to the payment
+    /// screen instead of waiting for the next launch.
+    func startBillingListener(uid: String) {
+        billingListener?.remove()
+        billingListener = Firestore.firestore()
+            .collection("users")
+            .document(uid)
+            .addSnapshotListener { [weak self] snapshot, error in
+                if let error {
+                    print("❌ Billing listener error: \(error.localizedDescription)")
+                    return
+                }
+                guard let data = snapshot?.data(),
+                      let billing = BusinessBillingSnapshot(data) else { return }
+                Task { @MainActor [weak self] in
+                    self?.applyBillingUpdate(billing, uid: uid)
+                }
+            }
+    }
+
+    private func stopBillingListener() {
+        billingListener?.remove()
+        billingListener = nil
+    }
+
+    private func applyBillingUpdate(_ billing: BusinessBillingSnapshot, uid: String) {
+        // Ignore late events from a previous account or role.
+        guard user?.uid == uid, userRole == .business else { return }
+        businessBillingSnapshot = billing
+        businessPaymentMethod = billing.paymentMethod
+        // Only ever remove access here. Granting access stays with the
+        // server-confirmed flow in PaymentPlanSelectionView.
+        if currentScreen == .businessDashboard, !billing.hasAccess {
+            print("🔒 Business billing access lapsed; returning to payment setup")
+            currentScreen = .businessPaymentSelection
+        }
     }
     
     // MARK: - Async login/signup
@@ -219,6 +317,9 @@ class AuthViewModel: ObservableObject {
         try? Auth.auth().signOut()
         user = nil
         userRole = .unknown
+        stopBillingListener()
+        businessPaymentMethod = nil
+        businessBillingSnapshot = nil
         currentScreen = .login
         print("🚪 Signed out")
     }

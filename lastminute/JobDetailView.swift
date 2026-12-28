@@ -55,7 +55,9 @@ struct JobDetailView: View {
                                     .font(.caption)
                                     .foregroundColor(accentBlue)
                                     .frame(width: 16)
-                                Text(job.paymentStatusValue == .held
+                                Text(job.isPaid
+                                     ? "The job is complete. 85% was sent to the worker and 15% was the platform fee."
+                                     : job.paymentStatusValue == .held
                                      ? "The job fee was charged to your card and is held securely. When the worker enters the completion code, 85% is sent to them automatically and 15% is the platform fee."
                                      : "Your saved card is charged when you accept a worker. The money is held until the job is completed, then 85% goes to the worker and 15% is the platform fee.")
                                     .font(.caption)
@@ -93,7 +95,9 @@ struct JobDetailView: View {
                         }
 
                         // Expiry
-                        if remainingTime > 0 {
+                        if job.status == "completed" {
+                            EmptyView()
+                        } else if remainingTime > 0 {
                             let hours = Int(remainingTime) / 3600
                             let minutes = (Int(remainingTime) % 3600) / 60
                             HStack(spacing: 4) {

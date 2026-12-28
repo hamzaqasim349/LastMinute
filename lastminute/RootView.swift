@@ -111,9 +111,15 @@ struct RootView: View {
                            .environmentObject(authViewModel)
                            .environmentObject(jobStore)
                 case .jobDetail(let jobID):
-                    if let job = jobStore.businessadvertisedJobs.first(where: { $0.id == jobID }) ?? jobStore.businessAcceptedJobs.first(where: { $0.id == jobID }) {
+                    if let job = jobStore.businessadvertisedJobs.first(where: { $0.id == jobID }) ?? jobStore.businessAcceptedJobs.first(where: { $0.id == jobID }) ?? jobStore.completedJobs.first(where: { $0.id == jobID }) {
                         JobDetailView(job: job)
                             .environmentObject(jobStore)
+                    } else {
+                        Text("This job is no longer available.")
+                            .font(.subheadline)
+                            .foregroundColor(.gray)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(red: 0.92, green: 0.95, blue: 1.0).ignoresSafeArea())
                     }
                 }
             }

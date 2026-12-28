@@ -5,6 +5,7 @@
 //  Created by Jabran Ali on 22/06/2025.
 //
 import SwiftUI
+import CoreLocation
 
 struct AdvertisedJobsView: View {
     @EnvironmentObject var jobStore: JobStore
@@ -12,8 +13,14 @@ struct AdvertisedJobsView: View {
 
     let isWorkerView: Bool
     let currentCandidate: Candidate?
+    var userLocation: CLLocation? = nil
+    var isUsingCentralLondon = false
 
     private let accentBlue = Color(red: 0.2, green: 0.4, blue: 0.8)
+
+    // Held here, not in the row: deleting or accepting a job removes its row,
+    // which would take the message with it.
+    @State private var statusPopup: StatusPopupData?
 
     var body: some View {
         ZStack {
@@ -23,12 +30,36 @@ struct AdvertisedJobsView: View {
             ScrollView {
                 LazyVStack(spacing: 14) {
                     if isWorkerView {
-                        if jobStore.businessadvertisedJobs.isEmpty {
+                        if isUsingCentralLondon {
+                            LondonLocationNotice()
+                        }
+
+                        if jobStore.unexpiredJobs.isEmpty {
                             emptyState(icon: "megaphone", message: "No jobs currently advertised.")
                         } else {
                             // Available (not yet applied)
-                            if !availableJobs.isEmpty {
-                                sectionHeader("Available Jobs")
+                            if let userLocation {
+                                let split = jobStore.splitByDistance(availableJobs, from: userLocation)
+
+                                sectionHeader("Nearby Jobs", subtitle: "Within \(Int(JobStore.nearbyMiles)) miles of \(isUsingCentralLondon ? "central London" : "you")")
+                                if split.nearby.isEmpty {
+                                    Text("No nearby jobs right now.")
+                                        .font(.subheadline)
+                                        .foregroundColor(.gray)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                ForEach(split.nearby) { job in
+                                    workerJobLink(job)
+                                }
+
+                                if !split.farther.isEmpty {
+                                    sectionHeader("Farther Away", subtitle: "More than \(Int(JobStore.nearbyMiles)) miles from \(isUsingCentralLondon ? "central London" : "you")")
+                                    ForEach(split.farther) { job in
+                                        workerJobLink(job)
+                                    }
+                                }
+                            } else if !availableJobs.isEmpty {
+                                sectionHeader("Available Jobs", subtitle: "Finding your location…")
                                 ForEach(availableJobs) { job in
                                     workerJobLink(job)
                                 }
@@ -49,9 +80,13 @@ struct AdvertisedJobsView: View {
                                 JobRowView(
                                     job: job,
                                     isWorkerView: false,
-                                    currentCandidate: nil
+                                    currentCandidate: nil,
+                                    onStatus: { statusPopup = $0 }
                                 )
                                 .environmentObject(jobStore)
+                                // New identity per status, so a job that moves
+                                // between sections isn't shown with stale content.
+                                .id("\(job.id)-\(job.status)")
                             }
                         }
 
@@ -61,9 +96,13 @@ struct AdvertisedJobsView: View {
                                 JobRowView(
                                     job: job,
                                     isWorkerView: false,
-                                    currentCandidate: nil
+                                    currentCandidate: nil,
+                                    onStatus: { statusPopup = $0 }
                                 )
                                 .environmentObject(jobStore)
+                                // New identity per status, so a job that moves
+                                // between sections isn't shown with stale content.
+                                .id("\(job.id)-\(job.status)")
                             }
                         }
 
@@ -80,6 +119,7 @@ struct AdvertisedJobsView: View {
                 await jobStore.refresh()
             }
         }
+        .statusPopup($statusPopup)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -94,14 +134,14 @@ struct AdvertisedJobsView: View {
 
     private var appliedJobs: [Job] {
         guard let candidate = currentCandidate else { return [] }
-        return jobStore.businessadvertisedJobs.filter { job in
+        return jobStore.unexpiredJobs.filter { job in
             job.candidates?.contains(where: { $0.id == candidate.id }) ?? false
         }
     }
 
     private var availableJobs: [Job] {
-        guard let candidate = currentCandidate else { return jobStore.businessadvertisedJobs }
-        return jobStore.businessadvertisedJobs.filter { job in
+        guard let candidate = currentCandidate else { return jobStore.unexpiredJobs }
+        return jobStore.unexpiredJobs.filter { job in
             !(job.candidates?.contains(where: { $0.id == candidate.id }) ?? false)
         }
     }
@@ -115,7 +155,8 @@ struct AdvertisedJobsView: View {
             JobRowView(
                 job: job,
                 isWorkerView: true,
-                currentCandidate: currentCandidate
+                currentCandidate: currentCandidate,
+                distanceText: userLocation.flatMap { jobStore.distanceText(for: job, from: $0) }
             )
             .environmentObject(jobStore)
         }
@@ -124,13 +165,18 @@ struct AdvertisedJobsView: View {
 
     // MARK: - Helpers
 
-    private func sectionHeader(_ title: String) -> some View {
-        HStack {
+    private func sectionHeader(_ title: String, subtitle: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.headline)
                 .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
-            Spacer()
+            if let subtitle {
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundColor(.gray)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 8)
     }
 
@@ -157,6 +203,8 @@ struct JobRowView: View {
     let job: Job
     let isWorkerView: Bool
     let currentCandidate: Candidate?
+    var distanceText: String? = nil
+    var onStatus: (StatusPopupData?) -> Void = { _ in }
 
     private let accentBlue = Color(red: 0.2, green: 0.4, blue: 0.8)
 
@@ -164,7 +212,6 @@ struct JobRowView: View {
     @State private var timer: Timer? = nil
     @State private var expandedCandidateID: String? = nil
     @State private var showDeleteAlert = false
-    @State private var statusPopup: StatusPopupData?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -189,7 +236,7 @@ struct JobRowView: View {
                         Button("Cancel", role: .cancel) { }
                         Button("Delete", role: .destructive) {
                             jobStore.deleteJob(job) { popup in
-                                statusPopup = popup
+                                onStatus(popup)
                             }
                         }
                     } message: {
@@ -203,6 +250,9 @@ struct JobRowView: View {
             // Job details
             VStack(alignment: .leading, spacing: 6) {
                 jobDetailRow(icon: "mappin.circle.fill", text: job.location)
+                if let distanceText {
+                    jobDetailRow(icon: "location.fill", text: distanceText)
+                }
                 jobDetailRow(icon: "sterlingsign.circle.fill", text: "\(job.pay) /hr")
                 jobDetailRow(icon: "calendar", text: formattedDate(job.date))
                 jobDetailRow(icon: "clock", text: job.time)
@@ -296,7 +346,7 @@ struct JobRowView: View {
                             },
                             onAccept: { done in
                                 Task {
-                                    statusPopup = await JobActions.accept(job: job, candidate: candidate)
+                                    onStatus(await JobActions.accept(job: job, candidate: candidate))
                                     done()
                                 }
                             },
@@ -328,7 +378,6 @@ struct JobRowView: View {
         .background(Color.white)
         .cornerRadius(14)
         .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
-        .statusPopup($statusPopup)
         .onAppear {
             updateRemainingTime()
             timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
@@ -389,7 +438,7 @@ struct CandidateRowView: View {
     private var isBusy: Bool { isAccepting || isRejecting }
 
     var isCandidateAccepted: Bool {
-        if job.status == "accepted", let acceptedId = job.acceptedCandidate?.id {
+        if ["accepted", "completed"].contains(job.status), let acceptedId = job.acceptedCandidate?.id {
             return acceptedId == candidate.id
         }
         return false
@@ -424,7 +473,7 @@ struct CandidateRowView: View {
                     detailRow("Phone", value: candidate.number.isEmpty ? "Not specified" : candidate.number)
                     detailRow("Experience", value: candidate.experience.isEmpty ? "Not specified" : candidate.experience)
 
-                    if !isCandidateAccepted {
+                    if !isCandidateAccepted && job.status != "completed" {
                         HStack(spacing: 10) {
                             Button {
                                 if job.paymentMethodValue == .card {
@@ -470,7 +519,7 @@ struct CandidateRowView: View {
                             .disabled(isBusy)
                         }
                         .padding(.top, 4)
-                    } else {
+                    } else if isCandidateAccepted {
                         HStack(spacing: 4) {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundColor(.green)

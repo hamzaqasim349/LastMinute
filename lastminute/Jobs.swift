@@ -359,7 +359,6 @@ class JobStore: ObservableObject {
     private var activeJobsListener: ListenerRegistration?
     private var completedJobsListener: ListenerRegistration?
     private var advertisedJobsListener: ListenerRegistration?
-    private let locationManager = CLLocationManager()
     // Computed property to get current user ID
     private var currentUserID: String? {
         Auth.auth().currentUser?.uid
@@ -578,25 +577,47 @@ class JobStore: ObservableObject {
         jobWithID.createdAt = now
         jobWithID.expiryDate = Calendar.current.date(byAdding: .hour, value: 24, to: now)
         
-        // Add device's current location to geoLocation
-        if let currentLocation = locationManager.location?.coordinate {
-            jobWithID.geoLocation = GeoPoint(latitude: currentLocation.latitude,
-                                             longitude: currentLocation.longitude)
-        } else {
-            print("⚠️ Could not get device location; job will not have geoLocation")
-            // You can optionally handle this case (e.g., prevent posting until location is available)
+        // The job is where the typed address is, not where the phone is: the
+        // business may be posting from somewhere else.
+        CLGeocoder().geocodeAddressString(
+            job.location,
+            in: Self.unitedKingdom,
+            preferredLocale: Locale(identifier: "en_GB")
+        ) { placemarks, error in
+            DispatchQueue.main.async {
+                // A town on its own only gives its centre, which could be miles
+                // from the job, so a street or postcode is needed.
+                guard let place = placemarks?.first,
+                      let coordinate = place.location?.coordinate,
+                      place.thoroughfare != nil || place.postalCode != nil else {
+                    let message = (error as? CLError)?.code == .network
+                        ? "We couldn't look up the address. Check your internet connection and try again."
+                        : "We couldn't find that address. Enter the street, town and postcode, then try again."
+                    completion?(NSError(domain: "", code: 404, userInfo: [NSLocalizedDescriptionKey: message]))
+                    return
+                }
+                jobWithID.geoLocation = GeoPoint(latitude: coordinate.latitude, longitude: coordinate.longitude)
+                self.saveNewJob(jobWithID, to: docRef, completion: completion)
+            }
         }
-        
-        let jobData = jobWithID.toDictionary()
-        
-        docRef.setData(jobData) { error in
+    }
+
+    // Makes the address lookup prefer UK matches.
+    private static let unitedKingdom = CLCircularRegion(
+        center: CLLocationCoordinate2D(latitude: 54.5, longitude: -3.0),
+        radius: 600_000,
+        identifier: "UK"
+    )
+
+    private func saveNewJob(_ job: Job, to docRef: DocumentReference, completion: ((Error?) -> Void)?) {
+        docRef.setData(job.toDictionary()) { error in
             if let error = error {
                 print("❌ Firestore error: \(error.localizedDescription)")
                 completion?(error)
             } else {
                 DispatchQueue.main.async {
-                    self.activeJobs.append(jobWithID)
-                    print("✅ Job successfully posted by \(currentUserID) with geoLocation: \(jobWithID.geoLocation)")
+                    self.activeJobs.append(job)
+                    print("✅ Job successfully posted")
                     completion?(nil)
                 }
             }
@@ -783,10 +804,31 @@ class JobStore: ObservableObject {
         return jobLocation.distance(from: user) / 1609.34
     }
     
-    func nearbyOpenJobs(userLocation: CLLocation, maxDistanceMiles: Double) -> [Job] {
-        businessadvertisedJobs.filter { job in
-            return distanceInMiles(from: job.geoLocation, to: userLocation) <= maxDistanceMiles
-        }
+    // Open jobs a worker can still apply to. Jobs without an expiry date are
+    // old ones, which the job page already treats as expired.
+    var unexpiredJobs: [Job] {
+        let now = Date()
+        return businessadvertisedJobs.filter { ($0.expiryDate ?? .distantPast) > now }
+    }
+
+    static let nearbyMiles: Double = 5
+
+    // "2.3 miles away", or nil for old jobs saved without a location (0,0).
+    func distanceText(for job: Job, from userLocation: CLLocation) -> String? {
+        guard job.geoLocation.latitude != 0 || job.geoLocation.longitude != 0 else { return nil }
+        let miles = distanceInMiles(from: job.geoLocation, to: userLocation)
+        return String(format: miles < 10 ? "%.1f miles away" : "%.0f miles away", miles)
+    }
+
+    // Splits jobs into nearby and farther away, closest first.
+    func splitByDistance(_ jobs: [Job], from userLocation: CLLocation) -> (nearby: [Job], farther: [Job]) {
+        let sorted = jobs
+            .map { (job: $0, miles: distanceInMiles(from: $0.geoLocation, to: userLocation)) }
+            .sorted { $0.miles < $1.miles }
+        return (
+            nearby: sorted.filter { $0.miles <= Self.nearbyMiles }.map(\.job),
+            farther: sorted.filter { $0.miles > Self.nearbyMiles }.map(\.job)
+        )
     }
     
     func workerMatchesJob(job: Job, worker: Candidate) -> Bool {
@@ -805,10 +847,15 @@ class JobStore: ObservableObject {
     
     func updateEligibleJobs(
         worker: Candidate,
-        userLocation: CLLocation,
-        maxDistanceMiles: Double = 5
+        userLocation: CLLocation?,
+        maxDistanceMiles: Double = JobStore.nearbyMiles
     ) {
-        eligibleJobs = businessadvertisedJobs.filter { job in
+        // No location yet: nothing can be called nearby until it is found.
+        guard let userLocation else {
+            eligibleJobs = []
+            return
+        }
+        eligibleJobs = unexpiredJobs.filter { job in
             // distance check
             let jobLocation = CLLocation(
                 latitude: job.geoLocation.latitude,

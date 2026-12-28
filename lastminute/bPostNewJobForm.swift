@@ -65,7 +65,7 @@ struct bPostNewJobForm: View {
                         sectionHeader("Job Info")
 
                         styledField("Job Title", text: $jobTitle)
-                        styledField("Address", text: $location)
+                        styledField("Address, town and postcode", text: $location)
 
                         // Pay field with currency
                         HStack(spacing: 0) {
@@ -358,10 +358,6 @@ struct bPostNewJobForm: View {
         let dateCopy = selectedDate
         let timeCopy = selectedTime
         let feeCopy = Double(jobFee) ?? 0
-        let latitude: Double = 51.5074
-        let longitude: Double = -0.1278
-
-        let geoPoint = GeoPoint(latitude: latitude, longitude: longitude)
         let combinedDate = combine(date: dateCopy, time: timeCopy)
 
         let newJob = Job(
@@ -373,7 +369,7 @@ struct bPostNewJobForm: View {
             time: formattedTime(combinedDate),
             postedBy: "",
             status: "open",
-            geoLocation: geoPoint,
+            geoLocation: GeoPoint(latitude: 0, longitude: 0), // set by JobStore.addJob
             requiredSkills: skillsCopy,
             requiresDrivingLicense: requiresLicenseCopy,
             paymentMethod: methodCopy,

@@ -233,4 +233,16 @@ extension Job {
     var isPaid: Bool {
         paymentStatusValue == .paid
     }
+
+    /// What the worker has earned from this job so far. Card jobs count once
+    /// the 85% share has been sent; cash jobs count their full fee once
+    /// completed. Older cash jobs without a recorded fee count as zero, since
+    /// only their hourly rate is known.
+    var workerEarnings: Double {
+        guard status == "completed" else { return 0 }
+        if paymentMethodValue == .card {
+            return isPaid ? (workerPayout ?? paymentBreakdown.workerAmount) : 0
+        }
+        return jobFee ?? 0
+    }
 }

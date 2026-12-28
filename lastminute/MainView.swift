@@ -48,7 +48,10 @@ struct MainView: View {
     var body: some View {
         VStack(spacing: 0) {
             // Notification widget
-            WorkerNotificationWidget()
+            WorkerNotificationWidget(
+                isFindingLocation: isFindingLocation,
+                isUsingCentralLondon: locationManager.isUsingCentralLondon
+            )
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 16)
@@ -105,30 +108,37 @@ struct MainView: View {
                 .accessibilityLabel("Sign Out")
             }
         }
-        .onChange(of: locationManager.userLocation) { location in
-            guard let location, let candidate = currentCandidate else { return }
-            jobStore.updateEligibleJobs(worker: candidate, userLocation: location)
+        .onChange(of: locationManager.userLocation) { _ in
+            refreshNearbyJobs()
+        }
+        .onChange(of: locationManager.authorizationStatus) { _ in
+            refreshNearbyJobs()
         }
         .onChange(of: jobStore.businessadvertisedJobs) { _ in
-            guard let candidate = currentCandidate else { return }
-            let currentLoc = locationManager.userLocation ?? CLLocation(latitude: 51.5074, longitude: -0.1278)
-            jobStore.updateEligibleJobs(worker: candidate, userLocation: currentLoc)
+            refreshNearbyJobs()
         }
         .onAppear {
             if let userId = authViewModel.user?.uid {
                 jobStore.startListeners(for: userId, userRole: authViewModel.userRole.rawValue)
                 jobStore.fetchCurrentCandidate(userId: userId)
             }
-            if let location = locationManager.userLocation, let candidate = currentCandidate {
-                jobStore.updateEligibleJobs(worker: candidate, userLocation: location)
-            }
+            refreshNearbyJobs()
         }
-        .onChange(of: jobStore.currentCandidate) { candidate in
+        .onChange(of: jobStore.currentCandidate) { _ in
             // Refresh eligible jobs once the real candidate is loaded
-            guard let candidate else { return }
-            let currentLoc = locationManager.userLocation ?? CLLocation(latitude: 51.5074, longitude: -0.1278)
-            jobStore.updateEligibleJobs(worker: candidate, userLocation: currentLoc)
+            refreshNearbyJobs()
         }
+    }
+
+    // MARK: - Location
+
+    private func refreshNearbyJobs() {
+        guard let candidate = currentCandidate else { return }
+        jobStore.updateEligibleJobs(worker: candidate, userLocation: locationManager.jobSearchLocation)
+    }
+
+    private var isFindingLocation: Bool {
+        locationManager.jobSearchLocation == nil
     }
 
     // MARK: - Nearby View
@@ -139,7 +149,7 @@ struct MainView: View {
                 ScrollView {
                     VStack(spacing: 20) {
                         // Earnings card
-                        ProfileBubbleView(totalEarnings: 0.0)
+                        ProfileBubbleView(totalEarnings: jobStore.completedJobs.reduce(0) { $0 + $1.workerEarnings })
                             .id("earnings")
 
                         // Nearby (available) jobs section
@@ -150,7 +160,12 @@ struct MainView: View {
                                     .foregroundColor(Color(red: 0.12, green: 0.15, blue: 0.3))
                                 Spacer()
                                 NavigationLink {
-                                    AdvertisedJobsView(isWorkerView: true, currentCandidate: candidate)
+                                    AdvertisedJobsView(
+                                        isWorkerView: true,
+                                        currentCandidate: candidate,
+                                        userLocation: locationManager.jobSearchLocation,
+                                        isUsingCentralLondon: locationManager.isUsingCentralLondon
+                                    )
                                 } label: {
                                     Text("View All")
                                         .font(.subheadline.bold())
@@ -158,12 +173,16 @@ struct MainView: View {
                                 }
                             }
 
+                            if locationManager.isUsingCentralLondon {
+                                LondonLocationNotice()
+                            }
+
                             if availableEligibleJobs.isEmpty {
                                 VStack(spacing: 10) {
                                     Image(systemName: "location.slash")
                                         .font(.system(size: 36))
                                         .foregroundColor(.gray.opacity(0.4))
-                                    Text("No nearby jobs found")
+                                    Text(isFindingLocation ? "Finding your location…" : "No nearby jobs found")
                                         .font(.subheadline)
                                         .foregroundColor(.gray)
                                 }
@@ -212,8 +231,7 @@ struct MainView: View {
                 }
                 .refreshable {
                     await jobStore.refresh()
-                    let currentLoc = locationManager.userLocation ?? CLLocation(latitude: 51.5074, longitude: -0.1278)
-                    jobStore.updateEligibleJobs(worker: candidate, userLocation: currentLoc)
+                    refreshNearbyJobs()
                 }
             } else {
                 VStack {
@@ -331,6 +349,8 @@ struct MainView: View {
 
     struct WorkerNotificationWidget: View {
         @EnvironmentObject var jobStore: JobStore
+        let isFindingLocation: Bool
+        let isUsingCentralLondon: Bool
 
         var body: some View {
             VStack(alignment: .leading, spacing: 10) {
@@ -353,11 +373,13 @@ struct MainView: View {
                 }
 
                 if !jobStore.eligibleJobs.isEmpty {
-                    Label("\(jobStore.eligibleJobs.count) nearby jobs available", systemImage: "location.fill")
+                    let count = jobStore.eligibleJobs.count
+                    let jobs = count == 1 ? "job" : "jobs"
+                    Label(isUsingCentralLondon ? "\(count) \(jobs) near central London" : "\(count) nearby \(jobs) available", systemImage: "location.fill")
                         .font(.subheadline)
                         .foregroundColor(.white)
                 } else {
-                    Label("No nearby jobs right now", systemImage: "location.slash")
+                    Label(isFindingLocation ? "Finding your location…" : isUsingCentralLondon ? "No jobs near central London right now" : "No nearby jobs right now", systemImage: "location.slash")
                         .font(.subheadline)
                         .foregroundColor(.white.opacity(0.85))
                 }
